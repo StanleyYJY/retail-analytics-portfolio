@@ -13,6 +13,7 @@ Author: Junyi (Stanley) Ye · [jyye.org](https://jyye.org)
 | Tests | 37 dbt tests: keys, relationships, and reconciliation tests that tie every mart back to the order lines to the penny | `dbt_project/models/marts/schema.yml`, `dbt_project/tests/` |
 | Churn early warning | Weekly walk-forward backtest of a logistic model against practical alert rules, at the same list size | `analysis/churn_backtest.py` |
 | Month-end forecast | Forecast the month's revenue from day 7, 14 and 21 and compare five methods | `analysis/month_end_forecast.py` |
+| Orchestration | Airflow DAG that runs the steps in order and holds the analyses behind the dbt tests | `orchestration/` |
 
 ## Results
 
@@ -69,12 +70,44 @@ uv run python -I analysis/churn_backtest.py
 uv run python -I analysis/month_end_forecast.py
 ```
 
+## Orchestration
+
+`orchestration/dags/retail_analytics_daily.py` is an Airflow DAG that runs the same steps as `run_all.sh`, one task per step.
+
+```mermaid
+flowchart LR
+  download_data --> data_contract --> dbt_run_staging --> dbt_run_marts
+  dbt_run_marts --> dbt_test_schema --> dbt_test_reconciliation --> quality_gate
+  quality_gate --> churn_backtest
+  quality_gate --> month_end_forecast
+```
+
+- **The gate.** `dbt_test_schema` runs the 31 key, not-null and relationship tests. `dbt_test_reconciliation` runs the 6 tests in `dbt_project/tests/`, which tie the marts back to the order lines. `quality_gate` and the two analyses use the default trigger rule, so they run only if every task before them succeeded. A failed contract check or a failed dbt test stops the run before any report is rewritten.
+- **Settings.** Daily at 06:00, `catchup=False`, `max_active_runs=1`, two retries five minutes apart, a timeout on every task, and a failure callback stub that logs the failed task (swap in a pager or chat call).
+- **Reruns.** Every task rebuilds its output in full, so a retry or a rerun of the same day gives the same result. The data-contract report is saved per run under `data/runs/<logical date>/`.
+- **dbt steps run one at a time** because DuckDB allows one writer on the warehouse file.
+
+Airflow is an optional dependency group, so `uv sync` and the steps above do not install it. To test the DAG and run it once locally, without a scheduler:
+
+```bash
+uv sync --group airflow
+export AIRFLOW_HOME="$PWD/.airflow"
+export AIRFLOW__CORE__DAGS_FOLDER="$PWD/orchestration/dags"
+export AIRFLOW__CORE__LOAD_EXAMPLES=False
+.venv/bin/pytest orchestration/tests            # DAG integrity: imports, edges, retries, timeouts
+.venv/bin/airflow db migrate                    # local SQLite metadata database under .airflow/
+.venv/bin/airflow dags test retail_analytics_daily 2026-11-29
+```
+
+Checked with Airflow 3.4.0 on Python 3.11: the integrity tests pass and `airflow dags test` completes all nine tasks in about 20 seconds with the data already downloaded. The DAG has not been run under a live scheduler, and the failure path (retries, callback) has not been exercised.
+
 ## Repository layout
 
 ```
 scripts/        download and data-contract checks
 dbt_project/    dbt models (staging, marts) and tests
 analysis/       churn backtest, month-end forecast
+orchestration/  Airflow DAG and its integrity test
 results/        generated reports and figures
 ```
 
